@@ -254,12 +254,12 @@ export function unlockMobileAudio() {
   }
 }
 
-// Global audio player manager
+// Global audio player manager (100% Neural Gemini TTS — ZERO robotic browser Web Speech fallback)
 class GlobalAudioPlayer {
   private currentAudio: HTMLAudioElement | null = null;
-  private currentUtterance: SpeechSynthesisUtterance | null = null;
   private onEndCallback: (() => void) | null = null;
   private playSessionId: number = 0;
+  private neuralAudioCache: Map<string, string> = new Map();
 
   public stop() {
     // Invalidate any in-flight asynchronous TTS requests so they never restart playback
@@ -272,12 +272,6 @@ class GlobalAudioPlayer {
         this.currentAudio.src = '';
       } catch (e) {}
       this.currentAudio = null;
-    }
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      try {
-        window.speechSynthesis.cancel();
-      } catch (e) {}
-      this.currentUtterance = null;
     }
     this.onEndCallback = null;
   }
@@ -293,7 +287,9 @@ class GlobalAudioPlayer {
       rate?: number;
       accent?: string;
       voiceId?: string;
-      allowBrowserFallback?: boolean;
+      onGeneratingChange?: (isGenerating: boolean) => void;
+      onAudioGenerated?: (base64: string) => void;
+      onPlaybackStart?: () => void;
       onEnd?: () => void;
       onError?: (err: any) => void;
     } = {}
@@ -303,52 +299,90 @@ class GlobalAudioPlayer {
     this.onEndCallback = options.onEnd || null;
 
     const rate = options.rate || 1.0;
+    const cleanText = (text || '').trim();
+    const cacheKey = `${options.voiceId || 'alex'}::${cleanText}`;
 
-    // 1. If we have Gemini generated audio base64, play it with high fidelity
-    if (audioBase64) {
-      this.playBase64Audio(audioBase64, sessionId, rate, options);
+    // 1. If we already have Gemini neural audio base64 (or cached in memory), play immediately
+    const resolvedCachedAudio = audioBase64 || this.neuralAudioCache.get(cacheKey);
+    if (resolvedCachedAudio) {
+      this.neuralAudioCache.set(cacheKey, resolvedCachedAudio);
+      options.onGeneratingChange?.(false);
+      this.playBase64Audio(resolvedCachedAudio, sessionId, rate, options);
       return;
     }
 
-    // 2. If no audioBase64 was provided but we have text, fetch high-quality TTS from /api/tts
+    // 2. Fetch 100% Neural TTS from /api/tts (with generous timeout for all 4 neural TTS models)
+    const fetchStart = Date.now();
+    options.onGeneratingChange?.(true);
+
     try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 60000);
+
       const res = await fetch('/api/tts', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
-          text,
+          text: cleanText,
           voiceId: options.voiceId || 'alex',
           accent: options.accent || 'American',
         }),
       });
 
-      // If user clicked Stop while fetch was running, do not play!
-      if (this.playSessionId !== sessionId) return;
+      clearTimeout(timeoutId);
 
-      if (res.ok) {
-        const data = await res.json();
-        if (this.playSessionId !== sessionId) return;
-
-        if (data.audioBase64) {
-          this.playBase64Audio(data.audioBase64, sessionId, rate, options);
-          return;
-        }
+      // If user clicked Stop while fetch was running, do not play
+      if (this.playSessionId !== sessionId) {
+        options.onGeneratingChange?.(false);
+        return;
       }
-    } catch (apiErr) {
-      console.warn('Dedicated TTS fetch failed:', apiErr);
-    }
 
-    if (this.playSessionId !== sessionId) return;
-
-    // 3. Fallback to Web Speech if server neural audio is unavailable so user always hears speech
-    if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
-      this.playWebSpeech(text, rate, options.accent, options.onEnd);
-    } else {
-      if (this.onEndCallback) {
-        const cb = this.onEndCallback;
-        this.onEndCallback = null;
-        cb();
+      const data = await res.json().catch(() => ({}));
+      if (this.playSessionId !== sessionId) {
+        options.onGeneratingChange?.(false);
+        return;
       }
+
+      if (res.ok && data.audioBase64) {
+        this.neuralAudioCache.set(cacheKey, data.audioBase64);
+        options.onGeneratingChange?.(false);
+        options.onAudioGenerated?.(data.audioBase64);
+        this.playBase64Audio(data.audioBase64, sessionId, rate, options);
+        return;
+      }
+
+      // Neural TTS failed after trying all neural models — report explicit diagnostic error (NEVER play local robotic voice)
+      options.onGeneratingChange?.(false);
+      const ttsErr: any = new Error(data.error || 'Não foi possível gerar a voz neural da IA.');
+      ttsErr.code = data.code || `ERR_TTS_HTTP_${res.status}`;
+      ttsErr.details =
+        data.details ||
+        data.warning ||
+        'Todos os modelos de voz neural falharam ou atingiram o limite diário.';
+      ttsErr.stage = 'tts';
+      ttsErr.elapsedMs = data.elapsedMs || Date.now() - fetchStart;
+      ttsErr.attempts = Array.isArray(data.attempts) ? data.attempts : undefined;
+      options.onError?.(ttsErr);
+    } catch (apiErr: any) {
+      if (this.playSessionId !== sessionId) {
+        options.onGeneratingChange?.(false);
+        return;
+      }
+      options.onGeneratingChange?.(false);
+      const isTimeout = apiErr?.name === 'AbortError';
+      const ttsErr: any = new Error(
+        isTimeout
+          ? 'Tempo limite excedido ao gerar a voz neural.'
+          : 'Falha de conexão ao solicitar a voz neural.'
+      );
+      ttsErr.code = isTimeout ? 'ERR_TTS_CLIENT_TIMEOUT' : 'ERR_TTS_NETWORK';
+      ttsErr.details = isTimeout
+        ? 'Os servidores de voz neural demoraram mais de 60s para responder. Clique em Tentar gerar voz novamente.'
+        : apiErr?.message || 'Verifique sua conexão e tente gerar a voz novamente.';
+      ttsErr.stage = 'tts';
+      ttsErr.elapsedMs = Date.now() - fetchStart;
+      options.onError?.(ttsErr);
     }
   }
 
@@ -356,7 +390,11 @@ class GlobalAudioPlayer {
     audioBase64: string,
     sessionId: number,
     rate: number,
-    options: { onEnd?: () => void; onError?: (err: any) => void }
+    options: {
+      onPlaybackStart?: () => void;
+      onEnd?: () => void;
+      onError?: (err: any) => void;
+    }
   ) {
     if (this.playSessionId !== sessionId) return;
 
@@ -384,85 +422,41 @@ class GlobalAudioPlayer {
         if (this.playSessionId !== sessionId) return;
         console.warn('Neural audio playback failed:', e);
         this.currentAudio = null;
-        options.onError?.(e);
-        if (this.onEndCallback) {
-          const cb = this.onEndCallback;
-          this.onEndCallback = null;
-          cb();
-        }
+        const playErr: any = new Error('Falha ao reproduzir o áudio neural no navegador.');
+        playErr.code = 'ERR_TTS_AUDIO_DECODE';
+        playErr.details = 'Toque em Tentar ouvir novamente para iniciar a reprodução.';
+        playErr.stage = 'tts';
+        options.onError?.(playErr);
       };
 
       const playPromise = audio.play();
       if (playPromise !== undefined) {
-        playPromise.catch((err) => {
-          if (this.playSessionId !== sessionId) return;
-          console.warn('Mobile autoplay blocked or audio play failed:', err);
-          this.currentAudio = null;
-          options.onError?.(err);
-          if (this.onEndCallback) {
-            const cb = this.onEndCallback;
-            this.onEndCallback = null;
-            cb();
-          }
-        });
+        playPromise
+          .then(() => {
+            if (this.playSessionId === sessionId) {
+              options.onPlaybackStart?.();
+            }
+          })
+          .catch((err) => {
+            if (this.playSessionId !== sessionId) return;
+            console.warn('Mobile autoplay blocked or audio play failed:', err);
+            this.currentAudio = null;
+            // Notice: When mobile browser blocks automatic playback, we keep the neural audio cached
+            // and simply let the user tap "Ouvir" to play the already-generated neural voice immediately!
+            if (this.onEndCallback) {
+              const cb = this.onEndCallback;
+              this.onEndCallback = null;
+              cb();
+            }
+          });
+      } else {
+        options.onPlaybackStart?.();
       }
-    } catch (err) {
+    } catch (err: any) {
       if (this.playSessionId !== sessionId) return;
       console.warn('Error initiating audio element:', err);
       options.onError?.(err);
     }
-  }
-
-  private playWebSpeech(
-    text: string,
-    rate: number = 1.0,
-    accent: string = 'American',
-    onEnd?: () => void
-  ) {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      onEnd?.();
-      return;
-    }
-
-    const utterance = new SpeechSynthesisUtterance(text);
-    utterance.rate = Math.max(0.7, Math.min(1.5, rate));
-    utterance.pitch = 1.0;
-
-    const voices = window.speechSynthesis.getVoices();
-    let targetLang = 'en-US';
-    if (accent === 'British') targetLang = 'en-GB';
-    if (accent === 'Australian') targetLang = 'en-AU';
-
-    const matchedVoice =
-      voices.find((v) => v.lang.startsWith(targetLang)) ||
-      voices.find((v) => v.lang.startsWith('en')) ||
-      voices[0];
-
-    if (matchedVoice) {
-      utterance.voice = matchedVoice;
-    }
-
-    utterance.onend = () => {
-      this.currentUtterance = null;
-      if (this.onEndCallback) {
-        const cb = this.onEndCallback;
-        this.onEndCallback = null;
-        cb();
-      }
-    };
-
-    utterance.onerror = (e) => {
-      console.warn('SpeechSynthesis error:', e);
-      this.currentUtterance = null;
-      if (this.onEndCallback) {
-        const cb = this.onEndCallback;
-        this.onEndCallback = null;
-        cb();
-      }
-    };
-
-    this.currentUtterance = utterance;
-    window.speechSynthesis.speak(utterance);
   }
 }
 

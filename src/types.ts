@@ -111,11 +111,21 @@ export interface SuggestedReply {
   tone: string;
 }
 
+export interface ModelAttemptDiagnostic {
+  stage: 'transcription' | 'chat' | 'tts';
+  model: string;
+  status: 'ok' | 'timeout' | 'quota_429' | 'unavailable_503' | 'empty' | 'error';
+  elapsedMs: number;
+  reason?: string;
+}
+
 export interface MessageSendError {
   message: string;
   details?: string;
   code?: string;
-  stage?: 'transcription' | 'chat';
+  stage?: 'client_audio' | 'network' | 'transcription' | 'chat' | 'tts';
+  elapsedMs?: number;
+  attempts?: ModelAttemptDiagnostic[];
 }
 
 export interface MessageRetryPayload {
@@ -139,6 +149,7 @@ export interface Message {
   feedback?: TurnFeedback;
   suggestedReplies?: SuggestedReply[];
   sendError?: MessageSendError;
+  ttsError?: MessageSendError;
   retryPayload?: MessageRetryPayload;
   timestamp: number;
 }

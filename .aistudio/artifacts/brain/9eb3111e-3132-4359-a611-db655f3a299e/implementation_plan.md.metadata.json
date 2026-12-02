@@ -1,6 +1,0 @@
-{
-  "summary":  "Plano de correção da transcrição/envio de áudio em WAV 16kHz, remoção total de mensagens de fallback falsas no backend e frontend, e adição de estado de erro real na conversa com opções de Tentar novamente e Editar texto.",
-  "updatedAt":  "2026-10-30T22:15:24.527194447Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

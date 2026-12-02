@@ -52,6 +52,49 @@ export function extractJson(text: string): any {
   }
 }
 
+export interface ModelAttemptDiagnostic {
+  stage: 'transcription' | 'chat' | 'tts';
+  model: string;
+  status: 'ok' | 'timeout' | 'quota_429' | 'unavailable_503' | 'empty' | 'error';
+  elapsedMs: number;
+  reason?: string;
+}
+
+// In-memory circuit breaker so models that hit 429 quota or repeated timeouts are skipped immediately
+const modelCooldownUntil = new Map<string, { until: number; reason: string }>();
+
+function isModelInCooldown(key: string): { coolingDown: boolean; reason?: string } {
+  const entry = modelCooldownUntil.get(key);
+  if (!entry) return { coolingDown: false };
+  if (Date.now() < entry.until) {
+    return { coolingDown: true, reason: entry.reason };
+  }
+  modelCooldownUntil.delete(key);
+  return { coolingDown: false };
+}
+
+function setModelCooldown(key: string, durationMs: number, reason: string) {
+  modelCooldownUntil.set(key, { until: Date.now() + durationMs, reason });
+}
+
+export function classifyGeminiError(err: any): {
+  status: ModelAttemptDiagnostic['status'];
+  shortReason: string;
+} {
+  const raw = String(err?.message || err || '').trim();
+  const code = err?.status || err?.code;
+  if (raw.includes('Tempo limite') || raw.toLowerCase().includes('timeout')) {
+    return { status: 'timeout', shortReason: 'Timeout do modelo' };
+  }
+  if (code === 429 || raw.includes('"code":429') || raw.includes('RESOURCE_EXHAUSTED') || raw.includes('quota')) {
+    return { status: 'quota_429', shortReason: 'Cota excedida (429)' };
+  }
+  if (code === 503 || raw.includes('"code":503') || raw.includes('UNAVAILABLE') || raw.includes('high demand')) {
+    return { status: 'unavailable_503', shortReason: 'Alta demanda (503)' };
+  }
+  return { status: 'error', shortReason: summarizeGeminiErrorPt(err) };
+}
+
 // Convert raw Gemini SDK ApiError / JSON messages into concise Portuguese reason strings
 export function summarizeGeminiErrorPt(err: any): string {
   const raw = String(err?.message || err || '').trim();
@@ -156,22 +199,36 @@ async function transcribeAndAnalyzeVoiceAudio(
   audioBase64: string,
   mimeType: string,
   contextSummary: string
-): Promise<{ transcript: string; pronunciationNotePt: string; errorReason?: string }> {
+): Promise<{
+  transcript: string;
+  pronunciationNotePt: string;
+  errorReason?: string;
+  errorCode?: string;
+  attempts: ModelAttemptDiagnostic[];
+}> {
   const cleanMime = (mimeType || 'audio/wav').split(';')[0].trim() || 'audio/wav';
   const cleanData = audioBase64.includes(',') ? audioBase64.split(',')[1].trim() : audioBase64.trim();
-  const audioModels = [
-    'gemini-3.5-flash-lite',
-    'gemini-flash-lite-latest',
-    'gemini-3.1-flash-lite',
-    'gemini-3.5-flash',
-    'gemini-3-flash-preview',
-    'gemini-3.5-transcribe',
-    'gemini-3.8-flash',
+  const audioModels: Array<{ name: string; timeoutMs: number }> = [
+    { name: 'gemini-3.5-flash-lite', timeoutMs: 7500 },
+    { name: 'gemini-flash-lite-latest', timeoutMs: 7500 },
+    { name: 'gemini-3.1-flash-lite', timeoutMs: 7500 },
+    { name: 'gemini-3.5-flash', timeoutMs: 9000 },
+    { name: 'gemini-3-flash-preview', timeoutMs: 9000 },
+    { name: 'gemini-3.5-transcribe', timeoutMs: 8000 },
+    { name: 'gemini-3.8-flash', timeoutMs: 9500 },
   ];
 
   let lastErrorReason = '';
+  let noSpeechDetections = 0;
+  const attempts: ModelAttemptDiagnostic[] = [];
 
-  for (const modelName of audioModels) {
+  for (const { name: modelName, timeoutMs } of audioModels) {
+    const cooldownKey = `stt:${modelName}`;
+    if (isModelInCooldown(cooldownKey).coolingDown) {
+      continue;
+    }
+
+    const attemptStart = Date.now();
     try {
       const config: any = {};
       if (modelName === 'gemini-3.1-flash-lite') {
@@ -215,13 +272,21 @@ PRONUNCIATION_NOTE: <1 brief sentence in Portuguese about their spoken pronuncia
       });
 
       const timeoutPromise = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error(`Tempo limite no modelo de áudio (${modelName})`)), 9000)
+        setTimeout(() => reject(new Error(`Tempo limite no modelo de áudio (${modelName})`)), timeoutMs)
       );
 
       const response: any = await Promise.race([audioPromise, timeoutPromise]);
+      const elapsedMs = Date.now() - attemptStart;
       const rawText = (response?.text || '').trim();
       if (!rawText) {
         lastErrorReason = `Modelo ${modelName} retornou transcrição vazia.`;
+        attempts.push({
+          stage: 'transcription',
+          model: modelName,
+          status: 'empty',
+          elapsedMs,
+          reason: 'Resposta vazia',
+        });
         continue;
       }
 
@@ -254,27 +319,71 @@ PRONUNCIATION_NOTE: <1 brief sentence in Portuguese about their spoken pronuncia
         transcript.toLowerCase() === 'none' ||
         transcript.toLowerCase() === 'silence'
       ) {
+        noSpeechDetections++;
         lastErrorReason = 'Nenhuma fala compreensível foi detectada na gravação.';
+        attempts.push({
+          stage: 'transcription',
+          model: modelName,
+          status: 'empty',
+          elapsedMs,
+          reason: 'Nenhuma fala detectada ([NO_SPEECH])',
+        });
+        if (noSpeechDetections >= 2) {
+          break;
+        }
         continue;
       }
 
-      console.log(`[SpeakFluent Audio] Transcribed with ${modelName}: "${transcript}"`);
-      return { transcript, pronunciationNotePt };
+      attempts.push({
+        stage: 'transcription',
+        model: modelName,
+        status: 'ok',
+        elapsedMs,
+      });
+      console.log(`[SpeakFluent Audio] Transcribed with ${modelName} (${elapsedMs}ms): "${transcript}"`);
+      return { transcript, pronunciationNotePt, attempts };
     } catch (err: any) {
+      const elapsedMs = Date.now() - attemptStart;
+      const classified = classifyGeminiError(err);
       lastErrorReason = summarizeGeminiErrorPt(err);
-      console.warn(`[SpeakFluent Audio] Model ${modelName} failed:`, lastErrorReason);
+
+      if (classified.status === 'quota_429') {
+        setModelCooldown(cooldownKey, 5 * 60 * 1000, classified.shortReason);
+      }
+
+      attempts.push({
+        stage: 'transcription',
+        model: modelName,
+        status: classified.status,
+        elapsedMs,
+        reason: classified.shortReason,
+      });
+      console.warn(`[SpeakFluent Audio] Model ${modelName} failed (${elapsedMs}ms):`, lastErrorReason);
     }
+  }
+
+  let errorCode = 'ERR_STT_MODELS_FAILED';
+  if (noSpeechDetections > 0 && attempts.every((a) => a.status === 'empty')) {
+    errorCode = 'ERR_STT_NO_SPEECH';
+  } else if (attempts.some((a) => a.status === 'quota_429') && attempts.every((a) => a.status === 'quota_429')) {
+    errorCode = 'ERR_STT_QUOTA_429';
+  } else if (attempts.some((a) => a.status === 'timeout') && attempts.every((a) => a.status === 'timeout')) {
+    errorCode = 'ERR_STT_TIMEOUT';
   }
 
   return {
     transcript: '',
     pronunciationNotePt: '',
     errorReason: lastErrorReason || 'Não foi possível transcrever o áudio.',
+    errorCode,
+    attempts,
   };
 }
 
 // 1. Conversation Chat Endpoint (Supports both text and direct multimodal audio input)
 apiRouter.post('/chat', async (req, res) => {
+  const requestStartTime = Date.now();
+  const allAttempts: ModelAttemptDiagnostic[] = [];
   try {
     const ai = getAiClient();
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
@@ -373,8 +482,10 @@ HOW TO USE THIS CONTINUOUS MEMORY:
       return res.status(503).json({
         error: 'Chave da API Gemini não configurada no servidor.',
         details: 'Verifique a variável GEMINI_API_KEY nas configurações do ambiente.',
-        code: 'MISSING_API_KEY',
+        code: 'ERR_API_KEY_MISSING',
         stage: 'chat',
+        elapsedMs: Date.now() - requestStartTime,
+        attempts: allAttempts,
       });
     }
 
@@ -398,6 +509,7 @@ HOW TO USE THIS CONTINUOUS MEMORY:
         cleanMimeType,
         fullContextSummary
       );
+      allAttempts.push(...audioAnalysis.attempts);
 
       if (audioAnalysis.transcript) {
         effectiveUserMessage = audioAnalysis.transcript;
@@ -408,12 +520,17 @@ HOW TO USE THIS CONTINUOUS MEMORY:
 
       if (!effectiveUserMessage) {
         return res.status(422).json({
-          error: 'Não foi possível identificar fala clara no áudio gravado.',
+          error:
+            audioAnalysis.errorCode === 'ERR_STT_NO_SPEECH'
+              ? 'Não foi possível identificar fala clara no áudio gravado.'
+              : 'Falha ao transcrever o áudio enviado.',
           details:
             audioAnalysis.errorReason ||
             'O áudio parece sem fala compreensível ou o serviço de transcrição falhou.',
-          code: 'TRANSCRIPTION_EMPTY',
+          code: audioAnalysis.errorCode || 'ERR_STT_MODELS_FAILED',
           stage: 'transcription',
+          elapsedMs: Date.now() - requestStartTime,
+          attempts: allAttempts,
         });
       }
     }
@@ -422,8 +539,10 @@ HOW TO USE THIS CONTINUOUS MEMORY:
       return res.status(400).json({
         error: 'Nenhuma mensagem de texto ou áudio válido foi enviada.',
         details: 'Digite uma mensagem ou grave seu áudio novamente.',
-        code: 'EMPTY_MESSAGE',
+        code: 'ERR_EMPTY_MESSAGE',
         stage: 'chat',
+        elapsedMs: Date.now() - requestStartTime,
+        attempts: allAttempts,
       });
     }
 
@@ -595,19 +714,25 @@ Return STRICT JSON matching this schema:
 }`;
     }
 
-    // Fast model chain with proper ThinkingLevel config and explicit error reporting (NO fake fallbacks)
-    const candidateModels = [
-      'gemini-3.5-flash-lite',
-      'gemini-flash-lite-latest',
-      'gemini-3.1-flash-lite',
-      'gemini-3.5-flash',
-      'gemini-3-flash-preview',
-      'gemini-3.8-flash',
+    // Fast model chain with per-model timeouts, cooldown circuit breaker, and explicit error reporting
+    const candidateModels: Array<{ name: string; timeoutMs: number }> = [
+      { name: 'gemini-3.5-flash-lite', timeoutMs: 8500 },
+      { name: 'gemini-flash-lite-latest', timeoutMs: 8500 },
+      { name: 'gemini-3.1-flash-lite', timeoutMs: 8500 },
+      { name: 'gemini-3.5-flash', timeoutMs: 10000 },
+      { name: 'gemini-3-flash-preview', timeoutMs: 10000 },
+      { name: 'gemini-3.8-flash', timeoutMs: 10500 },
     ];
     let parsedData: any = null;
     let lastTutorError = '';
 
-    for (const modelName of candidateModels) {
+    for (const { name: modelName, timeoutMs } of candidateModels) {
+      const cooldownKey = `chat:${modelName}`;
+      if (isModelInCooldown(cooldownKey).coolingDown) {
+        continue;
+      }
+
+      const attemptStart = Date.now();
       try {
         console.log(`[SpeakFluent] Trying tutor model: ${modelName}`);
         const config: any = {
@@ -626,100 +751,100 @@ Return STRICT JSON matching this schema:
         });
 
         const timeoutPromise = new Promise((_, reject) =>
-          setTimeout(() => reject(new Error(`Tempo limite excedido no modelo ${modelName}`)), 10000)
+          setTimeout(() => reject(new Error(`Tempo limite excedido no modelo ${modelName}`)), timeoutMs)
         );
 
         const textResponse: any = await Promise.race([genPromise, timeoutPromise]);
+        const elapsedMs = Date.now() - attemptStart;
 
         if (textResponse?.text) {
           parsedData = extractJson(textResponse.text);
-          console.log(`[SpeakFluent] Model ${modelName} succeeded!`);
+          allAttempts.push({
+            stage: 'chat',
+            model: modelName,
+            status: 'ok',
+            elapsedMs,
+          });
+          console.log(`[SpeakFluent] Model ${modelName} succeeded in ${elapsedMs}ms!`);
           break;
+        } else {
+          allAttempts.push({
+            stage: 'chat',
+            model: modelName,
+            status: 'empty',
+            elapsedMs,
+            reason: 'Resposta JSON vazia',
+          });
         }
       } catch (err: any) {
+        const elapsedMs = Date.now() - attemptStart;
+        const classified = classifyGeminiError(err);
         lastTutorError = summarizeGeminiErrorPt(err);
-        console.warn(`[SpeakFluent] Model ${modelName} failed or unavailable:`, lastTutorError);
+
+        if (classified.status === 'quota_429') {
+          setModelCooldown(cooldownKey, 5 * 60 * 1000, classified.shortReason);
+        }
+
+        allAttempts.push({
+          stage: 'chat',
+          model: modelName,
+          status: classified.status,
+          elapsedMs,
+          reason: classified.shortReason,
+        });
+        console.warn(`[SpeakFluent] Model ${modelName} failed (${elapsedMs}ms):`, lastTutorError);
       }
     }
 
-    // Never return a fake tutor message if all models fail — return an explicit 502 error so user can retry
+    // Never return a fake tutor message if all models fail — return an explicit 502 error with full attempt diagnostics
     if (!parsedData) {
-      console.error('[SpeakFluent] All tutor models failed:', lastTutorError);
+      const chatAttempts = allAttempts.filter((a) => a.stage === 'chat');
+      let tutorErrorCode = 'ERR_TUTOR_MODELS_FAILED';
+      if (chatAttempts.length > 0 && chatAttempts.every((a) => a.status === 'timeout')) {
+        tutorErrorCode = 'ERR_TUTOR_TIMEOUT';
+      } else if (chatAttempts.length > 0 && chatAttempts.every((a) => a.status === 'quota_429')) {
+        tutorErrorCode = 'ERR_TUTOR_QUOTA_429';
+      }
+
+      console.error('[SpeakFluent] All tutor models failed:', tutorErrorCode, lastTutorError);
       return res.status(502).json({
         error: 'Não foi possível gerar a resposta do tutor no momento.',
         details: lastTutorError || 'Os modelos de IA não responderam a tempo.',
-        code: 'TUTOR_API_ERROR',
+        code: tutorErrorCode,
         stage: 'chat',
         userTranscription: effectiveUserMessage,
+        elapsedMs: Date.now() - requestStartTime,
+        attempts: allAttempts,
       });
     }
 
-    // TTS generation with strict timeout & non-blocking fallback
-    let audioBase64: string | null = null;
-    if (generateAudio && ai && parsedData.replyText) {
-      try {
-        const selectedVoice = resolveVoice(voiceId || tutorDisplayName, 'Fenrir');
-        const ttsCandidateModels = [
-          'gemini-3.1-flash-tts-preview',
-          'gemini-2.5-flash-preview-tts',
-          'gemini-3.8-flash-tts',
-          'gemini-3.8-flash-lite-tts',
-        ];
-
-        for (const ttsModel of ttsCandidateModels) {
-          try {
-            const ttsPromise = ai.models.generateContent({
-              model: ttsModel,
-              contents: parsedData.replyText,
-              config: {
-                responseModalities: ['AUDIO'],
-                speechConfig: {
-                  voiceConfig: {
-                    prebuiltVoiceConfig: { voiceName: selectedVoice },
-                  },
-                },
-              },
-            });
-
-            const timeoutPromise = new Promise((_, reject) =>
-              setTimeout(() => reject(new Error('TTS timeout')), 6000)
-            );
-
-            const ttsResponse: any = await Promise.race([ttsPromise, timeoutPromise]);
-            const rawAudioData = ttsResponse?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
-            if (rawAudioData) {
-              audioBase64 = ensureWavBase64(rawAudioData, 24000);
-              break;
-            }
-          } catch (mErr: any) {
-            console.warn(`[Tutor] TTS model ${ttsModel} attempt failed:`, mErr?.message || mErr);
-          }
-        }
-      } catch (audioErr) {
-        console.log('[Tutor] TTS generation error or timeout:', audioErr);
-      }
-    }
-
+    // Option A: Return the text response & pedagogical feedback immediately so the message bubble
+    // appears right away on mobile, while the client requests 100% Neural TTS asynchronously via /api/tts.
     return res.json({
       ...parsedData,
       userTranscription: effectiveUserMessage || parsedData.userTranscription || '',
       newMemoryFacts: Array.isArray(parsedData.newMemoryFacts) ? parsedData.newMemoryFacts : [],
-      audioBase64,
+      audioBase64: null,
       audioMimeType: 'audio/wav',
+      elapsedMs: Date.now() - requestStartTime,
+      attempts: allAttempts,
     });
   } catch (err: any) {
     console.error('Unhandled error in /api/chat:', err);
     return res.status(500).json({
       error: 'Erro ao processar sua mensagem na API.',
       details: err?.message || 'Falha inesperada na comunicação com o servidor.',
-      code: 'INTERNAL_CHAT_ERROR',
+      code: 'ERR_SERVER_EXCEPTION',
       stage: 'chat',
+      elapsedMs: Date.now() - requestStartTime,
+      attempts: allAttempts,
     });
   }
 });
 
 // 1.5 Dedicated Contextual Audio Transcription Endpoint (for "Edit before sending")
 apiRouter.post('/transcribe', async (req, res) => {
+  const requestStartTime = Date.now();
   try {
     const ai = getAiClient();
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
@@ -729,10 +854,12 @@ apiRouter.post('/transcribe', async (req, res) => {
       return res.status(400).json({
         error: 'Áudio não fornecido ou chave da API não configurada.',
         details: !ai ? 'GEMINI_API_KEY ausente no servidor.' : 'Buffer de áudio vazio.',
+        code: !ai ? 'ERR_API_KEY_MISSING' : 'ERR_AUDIO_EMPTY_BLOB',
+        elapsedMs: Date.now() - requestStartTime,
       });
     }
 
-    const { transcript, errorReason } = await transcribeAndAnalyzeVoiceAudio(
+    const { transcript, errorReason, errorCode, attempts } = await transcribeAndAnalyzeVoiceAudio(
       ai,
       audioBase64,
       mimeType,
@@ -740,56 +867,113 @@ apiRouter.post('/transcribe', async (req, res) => {
     );
 
     if (transcript) {
-      return res.json({ transcription: transcript });
+      return res.json({
+        transcription: transcript,
+        elapsedMs: Date.now() - requestStartTime,
+        attempts,
+      });
     }
 
     return res.status(422).json({
       error: 'Não foi possível identificar fala clara no áudio.',
       details: errorReason || 'Tente falar mais próximo ao microfone ou digite o texto.',
+      code: errorCode || 'ERR_STT_MODELS_FAILED',
+      elapsedMs: Date.now() - requestStartTime,
+      attempts,
     });
   } catch (err: any) {
     return res.status(500).json({
       error: 'Erro ao transcrever áudio.',
       details: err?.message || 'Falha inesperada no serviço de transcrição.',
+      code: 'ERR_SERVER_EXCEPTION',
+      elapsedMs: Date.now() - requestStartTime,
     });
   }
 });
 
-// 2. Dedicated Text-to-Speech Endpoint
+// In-memory LRU cache for synthesized neural TTS audio to save daily quota on replays
+const ttsServerCache = new Map<string, string>();
+
+// 2. Dedicated 100% Neural Text-to-Speech Endpoint (NO local Web Speech fallback)
 apiRouter.post('/tts', async (req, res) => {
+  const requestStartTime = Date.now();
+  const attempts: ModelAttemptDiagnostic[] = [];
+
   try {
     const ai = getAiClient();
     const body = typeof req.body === 'string' ? JSON.parse(req.body) : (req.body || {});
     const { text, voiceId = 'alex', voiceName } = body;
 
     if (!text || typeof text !== 'string' || !text.trim()) {
-      return res.status(400).json({ error: 'Text is required for TTS.' });
-    }
-
-    if (!ai) {
-      console.warn('[TTS] GEMINI_API_KEY is not configured on the server. Returning graceful fallback.');
-      return res.status(200).json({
-        audioBase64: null,
-        fallbackToWebSpeech: true,
-        warning: 'GEMINI_API_KEY not configured on server.',
+      return res.status(400).json({
+        error: 'Texto vazio para geração de voz neural.',
+        code: 'ERR_TTS_EMPTY_TEXT',
+        stage: 'tts',
       });
     }
 
+    if (!ai) {
+      return res.status(503).json({
+        error: 'Chave da API Gemini não configurada no servidor.',
+        details: 'Verifique a variável GEMINI_API_KEY nas configurações do ambiente.',
+        code: 'ERR_API_KEY_MISSING',
+        stage: 'tts',
+        elapsedMs: Date.now() - requestStartTime,
+        attempts,
+      });
+    }
+
+    const cleanText = text.trim();
     const selectedVoice = resolveVoice(voiceId || voiceName, 'Fenrir');
-    const ttsCandidateModels = [
-      'gemini-3.8-flash-tts',
-      'gemini-3.1-flash-tts-preview',
-      'gemini-2.5-flash-preview-tts',
-      'gemini-3.8-flash-lite-tts',
+    const cacheKey = `${selectedVoice}::${cleanText}`;
+
+    const cachedWav = ttsServerCache.get(cacheKey);
+    if (cachedWav) {
+      return res.json({
+        audioBase64: cachedWav,
+        mimeType: 'audio/wav',
+        cached: true,
+        elapsedMs: Date.now() - requestStartTime,
+        attempts: [
+          {
+            stage: 'tts',
+            model: 'cache-neural-wav',
+            status: 'ok',
+            elapsedMs: 0,
+          },
+        ],
+      });
+    }
+
+    // Try all 4 neural TTS models with a generous 14-second timeout per model (no total cap)
+    const ttsCandidateModels: Array<{ name: string; timeoutMs: number }> = [
+      { name: 'gemini-3.1-flash-tts-preview', timeoutMs: 14000 },
+      { name: 'gemini-2.5-flash-preview-tts', timeoutMs: 14000 },
+      { name: 'gemini-3.8-flash-tts', timeoutMs: 14000 },
+      { name: 'gemini-3.8-flash-lite-tts', timeoutMs: 14000 },
     ];
     let audioData: string | null = null;
-    let lastError: any = null;
+    let lastErrorReason = '';
 
-    for (const model of ttsCandidateModels) {
-      try {
-        const ttsResponse = await ai.models.generateContent({
+    for (const { name: model, timeoutMs } of ttsCandidateModels) {
+      const cooldownKey = `tts:${model}`;
+      const cd = isModelInCooldown(cooldownKey);
+      if (cd.coolingDown) {
+        attempts.push({
+          stage: 'tts',
           model,
-          contents: text.trim(),
+          status: 'quota_429',
+          elapsedMs: 0,
+          reason: 'Cota 429 esgotada (em pausa)',
+        });
+        continue;
+      }
+
+      const attemptStart = Date.now();
+      try {
+        const ttsPromise = ai.models.generateContent({
+          model,
+          contents: cleanText,
           config: {
             responseModalities: ['AUDIO'],
             speechConfig: {
@@ -800,14 +984,55 @@ apiRouter.post('/tts', async (req, res) => {
           },
         });
 
-        const rawAudioData = ttsResponse.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || null;
+        const timeoutPromise = new Promise((_, reject) =>
+          setTimeout(() => reject(new Error(`Tempo limite no modelo de voz (${model})`)), timeoutMs)
+        );
+
+        const ttsResponse: any = await Promise.race([ttsPromise, timeoutPromise]);
+        const elapsedMs = Date.now() - attemptStart;
+
+        const rawAudioData = ttsResponse?.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data || null;
         if (rawAudioData) {
           audioData = ensureWavBase64(rawAudioData, 24000);
+          attempts.push({
+            stage: 'tts',
+            model,
+            status: 'ok',
+            elapsedMs,
+          });
+          // Store in LRU cache (keep max 100 entries)
+          if (ttsServerCache.size >= 100) {
+            const firstKey = ttsServerCache.keys().next().value;
+            if (firstKey) ttsServerCache.delete(firstKey);
+          }
+          ttsServerCache.set(cacheKey, audioData);
           break;
+        } else {
+          attempts.push({
+            stage: 'tts',
+            model,
+            status: 'empty',
+            elapsedMs,
+            reason: 'Áudio vazio retornado',
+          });
         }
       } catch (err: any) {
-        lastError = err;
-        console.warn(`[TTS] Model ${model} failed:`, err?.message || err);
+        const elapsedMs = Date.now() - attemptStart;
+        const classified = classifyGeminiError(err);
+        lastErrorReason = summarizeGeminiErrorPt(err);
+
+        // Only put a TTS model into cooldown when it hits 429 daily quota limit (never on timeout)
+        if (classified.status === 'quota_429') {
+          setModelCooldown(cooldownKey, 30 * 60 * 1000, classified.shortReason);
+        }
+
+        attempts.push({
+          stage: 'tts',
+          model,
+          status: classified.status,
+          elapsedMs,
+          reason: classified.shortReason,
+        });
       }
     }
 
@@ -815,21 +1040,41 @@ apiRouter.post('/tts', async (req, res) => {
       return res.json({
         audioBase64: audioData,
         mimeType: 'audio/wav',
+        elapsedMs: Date.now() - requestStartTime,
+        attempts,
       });
     }
 
-    // Gracefully advise client to fallback to WebSpeech rather than crashing with 500
-    return res.status(200).json({
-      audioBase64: null,
-      fallbackToWebSpeech: true,
-      warning: lastError?.message || 'TTS generation unavailable.',
+    // All 4 neural TTS models failed: return explicit 502 with diagnostic code (NEVER fallback to local WebSpeech)
+    let ttsErrorCode = 'ERR_TTS_MODELS_FAILED';
+    if (attempts.length > 0 && attempts.every((a) => a.status === 'quota_429')) {
+      ttsErrorCode = 'ERR_TTS_QUOTA_429';
+    } else if (attempts.length > 0 && attempts.every((a) => a.status === 'timeout')) {
+      ttsErrorCode = 'ERR_TTS_TIMEOUT';
+    }
+
+    return res.status(502).json({
+      error:
+        ttsErrorCode === 'ERR_TTS_QUOTA_429'
+          ? 'Limite diário gratuito de voz neural atingido nos 4 modelos TTS.'
+          : 'Não foi possível gerar a voz neural após tentar os 4 modelos.',
+      details:
+        lastErrorReason ||
+        'Os modelos de voz neural atingiram a cota diária ou excederam o tempo limite de 14s.',
+      code: ttsErrorCode,
+      stage: 'tts',
+      elapsedMs: Date.now() - requestStartTime,
+      attempts,
     });
   } catch (error: any) {
     console.error('Error in /api/tts handler:', error);
-    return res.status(200).json({
-      audioBase64: null,
-      fallbackToWebSpeech: true,
-      error: error?.message || 'Internal handler error',
+    return res.status(500).json({
+      error: 'Erro interno ao gerar voz neural.',
+      details: error?.message || 'Falha inesperada no serviço de síntese de voz.',
+      code: 'ERR_TTS_SERVER_EXCEPTION',
+      stage: 'tts',
+      elapsedMs: Date.now() - requestStartTime,
+      attempts,
     });
   }
 });

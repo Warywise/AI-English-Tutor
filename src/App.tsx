@@ -146,8 +146,9 @@ export default function App() {
   const [playingUserAudioId, setPlayingUserAudioId] = useState<string | null>(null);
   const [inputBarNotice, setInputBarNotice] = useState<{ title: string; details?: string } | null>(null);
 
-  // Audio Playback state
+  // Audio Playback & Neural TTS Generation state
   const [currentlyPlayingId, setCurrentlyPlayingId] = useState<string | null>(null);
+  const [generatingAudioId, setGeneratingAudioId] = useState<string | null>(null);
 
   // Modals
   const [isScenarioModalOpen, setIsScenarioModalOpen] = useState(false);
@@ -563,8 +564,14 @@ export default function App() {
       setIsRecordingAudio(false);
       setIsRecordingPaused(false);
       setRecordingSeconds(0);
+      const rawMsg = String(err?.message || '');
+      const localAudioCode = rawMsg.includes('Nenhum som captado')
+        ? 'ERR_AUDIO_SILENT_MIC'
+        : rawMsg.includes('vazio')
+        ? 'ERR_AUDIO_EMPTY_BLOB'
+        : 'ERR_AUDIO_CAPTURE';
       setInputBarNotice({
-        title: 'Áudio não enviado',
+        title: `Áudio não enviado [${localAudioCode}]`,
         details: err?.message || 'Não foi possível capturar o áudio do microfone. Tente gravar novamente.',
       });
     }
@@ -606,6 +613,7 @@ export default function App() {
   const handleStopAudio = () => {
     audioPlayer.stop();
     setCurrentlyPlayingId(null);
+    setGeneratingAudioId(null);
     if (userAudioElementRef.current) {
       try {
         userAudioElementRef.current.pause();
@@ -615,7 +623,7 @@ export default function App() {
     }
   };
 
-  // Audio Playback
+  // 100% Neural Audio Playback (Option A: generates neural audio asynchronously & caches on message, NEVER falls back to local voice)
   const handlePlayAudio = (
     id: string,
     text: string,
@@ -624,24 +632,82 @@ export default function App() {
   ) => {
     unlockMobileAudio();
 
-    // If already playing this message and user clicked play without asking for a different speed, STOP!
-    if (currentlyPlayingId === id && (!customSpeed || customSpeed === playbackSpeed)) {
+    // If already playing or generating this message and user clicked without asking for a different speed, STOP!
+    if (
+      (currentlyPlayingId === id || generatingAudioId === id) &&
+      (!customSpeed || customSpeed === playbackSpeed)
+    ) {
       handleStopAudio();
       return;
     }
 
     handleStopAudio();
-    setCurrentlyPlayingId(id);
     const speed = customSpeed || playbackSpeed;
+
+    // Clear any previous TTS error on this message
+    setMessages((prev) =>
+      prev.map((m) => (m.id === id && m.ttsError ? { ...m, ttsError: undefined } : m))
+    );
+
+    if (audioBase64) {
+      setCurrentlyPlayingId(id);
+    } else {
+      setGeneratingAudioId(id);
+    }
 
     audioPlayer.play(text, audioBase64, {
       rate: speed,
       accent,
       voiceId,
-      onEnd: () => setCurrentlyPlayingId(null),
+      onGeneratingChange: (isGen) => {
+        if (isGen) {
+          setGeneratingAudioId(id);
+          setCurrentlyPlayingId(null);
+        } else {
+          setGeneratingAudioId((prev) => (prev === id ? null : prev));
+        }
+      },
+      onAudioGenerated: (generatedBase64) => {
+        // Cache the synthesized neural WAV on the message so replays (1.0x or 0.75x) are instant
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === id
+              ? { ...m, audioBase64: generatedBase64, audioMimeType: 'audio/wav', ttsError: undefined }
+              : m
+          )
+        );
+      },
+      onPlaybackStart: () => {
+        setGeneratingAudioId((prev) => (prev === id ? null : prev));
+        setCurrentlyPlayingId(id);
+      },
+      onEnd: () => {
+        setGeneratingAudioId((prev) => (prev === id ? null : prev));
+        setCurrentlyPlayingId((prev) => (prev === id ? null : prev));
+      },
       onError: (err) => {
-        console.warn('Audio playback error:', err);
-        setCurrentlyPlayingId(null);
+        console.warn('Neural TTS generation or playback error:', err);
+        setGeneratingAudioId((prev) => (prev === id ? null : prev));
+        setCurrentlyPlayingId((prev) => (prev === id ? null : prev));
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === id
+              ? {
+                  ...m,
+                  ttsError: {
+                    message: err?.message || 'Não foi possível gerar a voz neural.',
+                    details:
+                      err?.details ||
+                      'Todos os 4 modelos de voz neural falharam ou atingiram a cota gratuita diária.',
+                    code: err?.code || 'ERR_TTS_MODELS_FAILED',
+                    stage: 'tts',
+                    elapsedMs: err?.elapsedMs,
+                    attempts: err?.attempts,
+                  },
+                }
+              : m
+          )
+        );
       },
     });
   };
@@ -711,9 +777,11 @@ export default function App() {
     setInterimTranscript('');
     setIsLoadingReply(true);
 
-    // AbortController with 25-second timeout to allow multimodal audio + contextual memory processing
+    // AbortController with 68-second safety ceiling so the client never cuts off the server
+    // before all fallback models have been tried.
+    const clientRequestStart = Date.now();
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 25000);
+    const timeoutId = setTimeout(() => controller.abort(), 68000);
 
     try {
       const res = await fetch('/api/chat', {
@@ -754,9 +822,11 @@ export default function App() {
         apiErr.errorTitle = data.error || 'Falha ao enviar mensagem';
         apiErr.errorDetails =
           data.details || 'Ocorreu uma instabilidade na comunicação com a IA. Tente novamente.';
-        apiErr.errorCode = data.code;
+        apiErr.errorCode = data.code || `ERR_HTTP_${res.status}`;
         apiErr.errorStage = data.stage || (isAudioSend && !text ? 'transcription' : 'chat');
         apiErr.userTranscription = data.userTranscription || '';
+        apiErr.elapsedMs = data.elapsedMs || Date.now() - clientRequestStart;
+        apiErr.attempts = Array.isArray(data.attempts) ? data.attempts : undefined;
         throw apiErr;
       }
 
@@ -836,24 +906,46 @@ export default function App() {
       }
     } catch (err: any) {
       clearTimeout(timeoutId);
+      const totalElapsedMs = err?.elapsedMs || Date.now() - clientRequestStart;
       console.warn('Chat error or timeout:', err);
 
       const isTimeout = err?.name === 'AbortError';
+      const isNetworkDrop =
+        !isTimeout &&
+        !err?.errorCode &&
+        (err?.name === 'TypeError' ||
+          String(err?.message || '').toLowerCase().includes('failed to fetch') ||
+          String(err?.message || '').toLowerCase().includes('network'));
+
       const partialTranscript = (err?.userTranscription || '').trim();
       const preservedText = partialTranscript || (!isAudioSend ? text : '');
 
+      const resolvedCode = isTimeout
+        ? 'ERR_CLIENT_TIMEOUT_68S'
+        : isNetworkDrop
+        ? 'ERR_CLIENT_NETWORK'
+        : err?.errorCode || 'ERR_UNKNOWN_API';
+
+      const resolvedStage = isTimeout || isNetworkDrop
+        ? 'network'
+        : err?.errorStage || (isAudioSend && !preservedText ? 'transcription' : 'chat');
+
       const errorTitle = isTimeout
-        ? 'Tempo limite de resposta excedido'
+        ? 'Tempo limite máximo esgotado (68s)'
+        : isNetworkDrop
+        ? 'Falha de conexão de rede no envio'
         : err?.errorTitle || err?.message || 'Falha ao enviar mensagem';
 
       const errorDetails = isTimeout
-        ? 'O servidor demorou além do esperado para responder. Você pode tentar novamente sem perder sua mensagem.'
+        ? 'A conexão demorou mais de 68 segundos sem resposta final do servidor. Verifique o sinal da rede e tente novamente.'
+        : isNetworkDrop
+        ? 'A conexão com o servidor oscilou ou caiu durante o envio do áudio. Clique em Tentar novamente.'
         : err?.errorDetails ||
           (isAudioSend
             ? 'Não foi possível transcrever ou processar o áudio enviado. Tente novamente ou edite como texto.'
             : 'Houve uma falha ao comunicar com o tutor de IA. Clique em Tentar novamente.');
 
-      // Mark the user's message bubble with the explicit error and preserve retryPayload (NO fake tutor reply!)
+      // Mark the user's message bubble with the explicit error, diagnostic code, and attempt trace (NO fake tutor reply!)
       setMessages((prev) =>
         prev.map((m) =>
           m.id === targetMsgId
@@ -865,8 +957,10 @@ export default function App() {
                 sendError: {
                   message: errorTitle,
                   details: errorDetails,
-                  code: err?.errorCode,
-                  stage: err?.errorStage || (isAudioSend && !preservedText ? 'transcription' : 'chat'),
+                  code: resolvedCode,
+                  stage: resolvedStage,
+                  elapsedMs: totalElapsedMs,
+                  attempts: err?.attempts,
                 },
                 retryPayload: {
                   text: preservedText || undefined,
@@ -1147,6 +1241,7 @@ export default function App() {
               {messages.map((message, msgIdx) => {
                 const isAssistant = message.role === 'assistant';
                 const isPlayingThis = currentlyPlayingId === message.id;
+                const isGeneratingThis = generatingAudioId === message.id;
                 const isPlayingMyVoice = playingUserAudioId === message.id;
                 const precedingUserMessage = isAssistant
                   ? messages
@@ -1174,10 +1269,16 @@ export default function App() {
                           · Áudio transcrito com IA
                         </span>
                       )}
-                      {isPlayingThis && (
+                      {isGeneratingThis && (
+                        <span className="flex items-center gap-1 text-[10px] font-semibold text-indigo-600 bg-indigo-50 px-2 py-0.5 rounded-full border border-indigo-200">
+                          <Loader2 className="w-3 h-3 animate-spin" />
+                          Gerando voz neural...
+                        </span>
+                      )}
+                      {isPlayingThis && !isGeneratingThis && (
                         <span className="flex items-center gap-1 text-[10px] font-semibold text-emerald-600 bg-emerald-50 px-2 py-0.5 rounded-full">
                           <Volume2 className="w-3 h-3 animate-pulse" />
-                          Reproduzindo ({playbackSpeed}x)
+                          Voz Neural ({playbackSpeed}x)
                         </span>
                       )}
                     </div>
@@ -1238,18 +1339,79 @@ export default function App() {
                       {/* Inline Error & Retry Actions (when sending or transcription fails) */}
                       {!isAssistant && message.sendError && (
                         <div className="mt-3 pt-3 border-t border-rose-800/80 space-y-2.5">
-                          <div className="flex items-start gap-2 bg-rose-900/60 border border-rose-700/60 rounded-2xl p-2.5">
-                            <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
-                            <div className="text-xs leading-relaxed">
-                              <p className="font-semibold text-rose-100">
-                                {message.sendError.message}
-                              </p>
-                              {message.sendError.details && (
-                                <p className="text-rose-200/90 mt-0.5">
-                                  {message.sendError.details}
+                          <div className="bg-rose-900/60 border border-rose-700/60 rounded-2xl p-2.5 space-y-2">
+                            <div className="flex items-start gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                              <div className="text-xs leading-relaxed flex-1 min-w-0">
+                                <div className="flex flex-wrap items-center gap-1.5 mb-1">
+                                  {message.sendError.code && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-rose-950/90 border border-rose-500/60 text-[10px] font-mono font-bold text-amber-200">
+                                      {message.sendError.code}
+                                    </span>
+                                  )}
+                                  {message.sendError.stage && (
+                                    <span className="inline-flex items-center px-1.5 py-0.5 rounded-md bg-rose-800/70 text-[10px] font-medium text-rose-100">
+                                      Etapa:{' '}
+                                      {message.sendError.stage === 'transcription'
+                                        ? '1. Transcrição do Áudio'
+                                        : message.sendError.stage === 'chat'
+                                        ? '2. Resposta do Tutor'
+                                        : 'Conexão / Rede'}
+                                    </span>
+                                  )}
+                                  {typeof message.sendError.elapsedMs === 'number' && (
+                                    <span className="text-[10px] font-mono text-rose-200/90">
+                                      ({(message.sendError.elapsedMs / 1000).toFixed(1)}s)
+                                    </span>
+                                  )}
+                                </div>
+                                <p className="font-semibold text-rose-100">
+                                  {message.sendError.message}
                                 </p>
-                              )}
+                                {message.sendError.details && (
+                                  <p className="text-rose-200/90 mt-0.5">
+                                    {message.sendError.details}
+                                  </p>
+                                )}
+                              </div>
                             </div>
+
+                            {/* Per-model attempt trace so the user sees every tried model and why it failed */}
+                            {Array.isArray(message.sendError.attempts) &&
+                              message.sendError.attempts.length > 0 && (
+                                <div className="pt-2 border-t border-rose-800/60 text-[10px] font-mono text-rose-200/90 space-y-1">
+                                  <p className="font-sans font-semibold text-rose-100 text-[10px] uppercase tracking-wider">
+                                    Histórico de tentativas ({message.sendError.attempts.length}):
+                                  </p>
+                                  <div className="max-h-28 overflow-y-auto space-y-0.5 pr-1">
+                                    {message.sendError.attempts.map((att, idx) => (
+                                      <div
+                                        key={idx}
+                                        className="flex items-center justify-between gap-2 bg-rose-950/50 px-2 py-0.5 rounded"
+                                      >
+                                        <span className="truncate">
+                                          {idx + 1}. [{att.stage === 'transcription' ? 'Áudio' : 'Tutor'}]{' '}
+                                          {att.model}
+                                        </span>
+                                        <span
+                                          className={`shrink-0 ${
+                                            att.status === 'ok'
+                                              ? 'text-emerald-300'
+                                              : att.status === 'timeout'
+                                              ? 'text-amber-300'
+                                              : 'text-rose-300'
+                                          }`}
+                                        >
+                                          {att.status === 'ok'
+                                            ? 'OK'
+                                            : att.reason || att.status}{' '}
+                                          ({(att.elapsedMs / 1000).toFixed(1)}s)
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                           </div>
 
                           <div className="flex flex-wrap items-center gap-2">
@@ -1307,69 +1469,147 @@ export default function App() {
 
                       {/* Audio & Action Bar (For Assistant Messages) */}
                       {isAssistant && (
-                        <div className="mt-3 pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex items-center gap-1.5">
-                            {/* Play / Stop Button */}
-                            <button
-                              onClick={() => {
-                                if (isPlayingThis) {
-                                  handleStopAudio();
-                                } else {
+                        <div className="mt-3 pt-2 border-t border-slate-100 space-y-2.5">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="flex items-center gap-1.5">
+                              {/* Play / Stop / Generating Neural Voice Button */}
+                              <button
+                                onClick={() => {
+                                  if (isPlayingThis || isGeneratingThis) {
+                                    handleStopAudio();
+                                  } else {
+                                    handlePlayAudio(
+                                      message.id,
+                                      message.text,
+                                      message.audioBase64,
+                                      playbackSpeed
+                                    );
+                                  }
+                                }}
+                                className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold transition-all ${
+                                  isPlayingThis
+                                    ? 'bg-rose-50 text-rose-600 border border-rose-200'
+                                    : isGeneratingThis
+                                    ? 'bg-indigo-100 text-indigo-700 border border-indigo-200'
+                                    : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
+                                }`}
+                              >
+                                {isGeneratingThis ? (
+                                  <>
+                                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                                    <span>Gerando voz neural...</span>
+                                  </>
+                                ) : isPlayingThis ? (
+                                  <>
+                                    <VolumeX className="w-3.5 h-3.5" />
+                                    <span>Parar</span>
+                                  </>
+                                ) : (
+                                  <>
+                                    <Volume2 className="w-3.5 h-3.5" />
+                                    <span>Ouvir ({playbackSpeed}x)</span>
+                                  </>
+                                )}
+                              </button>
+
+                              {/* Slow 0.75x Button */}
+                              <button
+                                onClick={() =>
                                   handlePlayAudio(
                                     message.id,
                                     message.text,
                                     message.audioBase64,
-                                    playbackSpeed
-                                  );
+                                    0.75
+                                  )
                                 }
-                              }}
-                              className={`flex items-center gap-1.5 px-2.5 py-1 rounded-xl text-xs font-semibold transition-all ${
-                                isPlayingThis
-                                  ? 'bg-rose-50 text-rose-600 border border-rose-200'
-                                  : 'bg-indigo-50 text-indigo-700 hover:bg-indigo-100'
-                              }`}
-                            >
-                              {isPlayingThis ? (
-                                <>
-                                  <VolumeX className="w-3.5 h-3.5" />
-                                  <span>Parar</span>
-                                </>
-                              ) : (
-                                <>
-                                  <Volume2 className="w-3.5 h-3.5" />
-                                  <span>Ouvir ({playbackSpeed}x)</span>
-                                </>
-                              )}
-                            </button>
+                                disabled={isGeneratingThis}
+                                className="px-2 py-1 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100 border border-slate-200 disabled:opacity-50"
+                                title="Ouvir em velocidade lenta (0.75x) para compreender cada fonema"
+                              >
+                                🐢 0.75x Lento
+                              </button>
+                            </div>
 
-                            {/* Slow 0.75x Button */}
+                            {/* Pronunciation Lab trigger */}
                             <button
-                              onClick={() =>
-                                handlePlayAudio(
-                                  message.id,
-                                  message.text,
-                                  message.audioBase64,
-                                  0.75
-                                )
-                              }
-                              className="px-2 py-1 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-100 border border-slate-200"
-                              title="Ouvir em velocidade lenta (0.75x) para compreender cada fonema"
+                              onClick={() => {
+                                setPronunciationPhrase(message.text);
+                              }}
+                              className="text-[11px] font-medium text-slate-400 hover:text-indigo-600 flex items-center gap-1"
+                              title="Ver análise fonética detalhada"
                             >
-                              🐢 0.75x Lento
+                              <HelpCircle className="w-3.5 h-3.5" />
+                              <span>Fonética</span>
                             </button>
                           </div>
 
-                          {/* Pronunciation Lab trigger */}
-                          <button
-                            onClick={() => {
-                              setPronunciationPhrase(message.text);
-                            }}
-                            className="text-[11px] font-medium text-slate-400 hover:text-indigo-600 flex items-center gap-1"
-                            title="Ver análise fonética detalhada"
-                          >
-                            <HelpCircle className="w-3.5 h-3.5" />
-                            <span>Fonética</span>
-                          </button>
+                          {/* Neural TTS Error Diagnostic & Retry Card (NO local robotic voice fallback!) */}
+                          {message.ttsError && !isGeneratingThis && (
+                            <div className="bg-amber-50/90 border border-amber-200 rounded-2xl p-2.5 text-xs text-slate-800 space-y-2">
+                              <div className="flex items-start gap-2">
+                                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                                <div className="flex-1 min-w-0">
+                                  <div className="flex flex-wrap items-center gap-1.5 mb-0.5">
+                                    {message.ttsError.code && (
+                                      <span className="inline-flex items-center px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-[10px] font-mono font-bold text-amber-900">
+                                        {message.ttsError.code}
+                                      </span>
+                                    )}
+                                    {typeof message.ttsError.elapsedMs === 'number' && (
+                                      <span className="text-[10px] font-mono text-slate-500">
+                                        ({(message.ttsError.elapsedMs / 1000).toFixed(1)}s)
+                                      </span>
+                                    )}
+                                  </div>
+                                  <p className="font-semibold text-amber-950">
+                                    {message.ttsError.message}
+                                  </p>
+                                  {message.ttsError.details && (
+                                    <p className="text-amber-800/90 text-[11px] mt-0.5">
+                                      {message.ttsError.details}
+                                    </p>
+                                  )}
+                                </div>
+                              </div>
+
+                              {Array.isArray(message.ttsError.attempts) &&
+                                message.ttsError.attempts.length > 0 && (
+                                  <div className="pt-1.5 border-t border-amber-200/70 text-[10px] font-mono text-slate-600 space-y-0.5">
+                                    {message.ttsError.attempts.map((att, idx) => (
+                                      <div
+                                        key={idx}
+                                        className="flex items-center justify-between gap-2 bg-white/70 px-2 py-0.5 rounded"
+                                      >
+                                        <span className="truncate">
+                                          {idx + 1}. {att.model}
+                                        </span>
+                                        <span className="shrink-0 font-semibold text-amber-800">
+                                          {att.reason || att.status} ({(att.elapsedMs / 1000).toFixed(1)}s)
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+
+                              <div className="flex items-center justify-end">
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handlePlayAudio(
+                                      message.id,
+                                      message.text,
+                                      message.audioBase64,
+                                      playbackSpeed
+                                    )
+                                  }
+                                  className="flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-semibold text-xs transition-colors shadow-xs"
+                                >
+                                  <RotateCcw className="w-3.5 h-3.5" />
+                                  <span>Tentar gerar voz neural novamente</span>
+                                </button>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
